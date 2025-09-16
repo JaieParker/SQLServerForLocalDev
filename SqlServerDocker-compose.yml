@@ -1,0 +1,20 @@
+version: "3.9"
+services:
+  mssql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    container_name: dev-sql
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "1433:1433"
+    volumes:
+      - "D:\\SQL\\SQLServerVolumes\\data:/var/opt/mssql/userdata"
+      - "D:\\SQL\\SQLServerVolumes\\log:/var/opt/mssql/userlog"
+      - "D:\\SQL\\SQLServerVolumes\\tempdb:/var/opt/mssql/tempdb"
+      - "D:\\SQL\\SQLServerVolumes\\backup:/var/opt/mssql/backup"
+    healthcheck:
+      test: ["CMD", "/opt/mssql-tools/bin/sqlcmd", "-S", "localhost", "-U", "SA", "-P", "$$MSSQL_SA_PASSWORD", "-Q", "SELECT 1"]
+      interval: 10s
+      retries: 10
+      start_period: 30s
+      timeout: 3s
