@@ -1,0 +1,1 @@
+.\Initialize-MssqlDockerDev.ps1 -Root "D:\SQL" -ProjectName "mssql-dev" -SaPassword "YourStrong!Passw0rd1" -ForceOverwrite -EnableReplication -SkipSampleDb -StartupWaitSeconds 1200
