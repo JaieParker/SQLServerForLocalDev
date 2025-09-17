@@ -74,7 +74,8 @@ param(
     [string]$SaPassword = "YourStrong!Passw0rd1",
     [string]$SampleDb = "DevTest",
     [switch]$SkipSampleDb,
-    [switch]$EnableReplication,
+  [switch]$EnableReplication, # retained for backward compatibility (now default)
+  [switch]$DisableReplication,
     [string]$ReplicationDistributorPassword = "ReplDistPW1!",
     [switch]$AutoStart,
   [switch]$ForceOverwrite,
@@ -83,7 +84,16 @@ param(
   [int]$HealthIntervalSeconds = 10,
   [int]$HealthTimeoutSeconds = 5,
   # Maximum seconds entrypoint will wait for first-run initialization (system DB upgrades) before failing
-  [int]$StartupWaitSeconds = 900
+  [int]$StartupWaitSeconds = 900,
+  # DANGEROUS: if set, deletes existing system database files (master/model/msdb/tempdb at next start) so SA password can be re-initialized.
+  [switch]$ResetSystemDbs,
+  # Wipes ALL volume directories (systemdb, data, log, tempdb, backup) before generation (destructive!)
+  [switch]$FullReset,
+  # When used with -AutoStart, waits for container health to be 'healthy' and confirms sqlcmd connectivity.
+  [switch]$WaitForReady,
+  # Max seconds to wait after autostart for health/sqlcmd readiness
+  [int]$PostStartWaitSeconds = 600
+  , [switch]$NamedSystemDbVolume
 )
 
 Write-Host "=== Initialize MSSQL Docker Dev Environment ===" -ForegroundColor Cyan
@@ -124,6 +134,42 @@ foreach ($p in $paths) {
     }
 }
 
+# ----- Optional destructive reset of system DBs -----
+if ($ResetSystemDbs) {
+  Write-Warning "-ResetSystemDbs specified: existing system database files in '$systemDbDir' will be deleted so a fresh master/model/msdb/tempdb are created. This will remove: logins (except contained), jobs, replication metadata, credentials, linked servers, etc."
+  if (Test-Path $systemDbDir) {
+    $dbFiles = Get-ChildItem -Path $systemDbDir -File -ErrorAction SilentlyContinue
+    foreach ($f in $dbFiles) {
+      try {
+        Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop
+      } catch {
+        Write-Warning "Failed to remove $($f.FullName): $($_.Exception.Message)"
+      }
+    }
+    $sentinel = Join-Path $systemDbDir '.initialized'
+    if (Test-Path $sentinel) { Remove-Item $sentinel -Force -ErrorAction SilentlyContinue }
+    Write-Host "System DB directory purged: $systemDbDir" -ForegroundColor Yellow
+  }
+}
+
+# ----- FullReset (destroy all volumes) -----
+if ($FullReset) {
+  Write-Warning "-FullReset specified: ALL volume directories under '$VolumesRoot' will be deleted. This is irreversible."
+  foreach ($dirName in 'systemdb','data','log','tempdb','backup') {
+    $target = Join-Path $VolumesRoot $dirName
+    if (Test-Path $target) {
+      try {
+        Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop
+        Write-Host "Removed: $target" -ForegroundColor Yellow
+      } catch {
+        $errMsg = $_.Exception.Message
+        Write-Warning ("Failed removing {0}: {1}" -f $target, $errMsg)
+      }
+    }
+    if (-not (Test-Path $target)) { New-Item -ItemType Directory -Path $target | Out-Null }
+  }
+}
+
 # ----- Utility Functions -----
 function Write-TextFile {
     param(
@@ -146,20 +192,24 @@ function Write-TextFile {
 }
 
 # Escape backslashes for .env & YAML (compose on Windows usually tolerates raw paths, but we keep them explicit)
-function Escape-Path {
+function Convert-PathLiteral {
   param([string]$P)
-  # Previous implementation double-escaped backslashes which  breaks Docker volume mount parsing in some cases.
+  # Previous implementation double-escaped backslashes which breaks Docker volume mount parsing in some cases.
   # Keep the raw Windows path; Compose handles it. We still allow users to share the drive in Docker Desktop.
   return $P
 }
 
-$envSystemDb = Escape-Path $systemDbDir
-$envData     = Escape-Path $dataDir
-$envLog      = Escape-Path $logDir
-$envTempdb   = Escape-Path $tempdbDir
-$envBackup   = Escape-Path $backupDir
+$envSystemDb = Convert-PathLiteral $systemDbDir
+$envData     = Convert-PathLiteral $dataDir
+$envLog      = Convert-PathLiteral $logDir
+$envTempdb   = Convert-PathLiteral $tempdbDir
+$envBackup   = Convert-PathLiteral $backupDir
 
-$replicationEnabledValue = [int][bool]$EnableReplication
+# Replication now enabled by default unless explicitly disabled
+$replicationEffective = $true
+if($DisableReplication){ $replicationEffective = $false }
+elseif($EnableReplication){ $replicationEffective = $true } # explicit request, already default
+$replicationEnabledValue = [int]$replicationEffective
 
 # ----- .env Content -----
 $envPath = Join-Path $projectPath ".env"
@@ -189,7 +239,39 @@ Write-TextFile -Path $envPath -Content $envContent
 
 # ----- docker-compose.yml -----
 $composePath = Join-Path $projectPath "docker-compose.yml"
-$composeContent = @'
+if($NamedSystemDbVolume){
+  $composeContent = @'
+version: "3.9"
+
+services:
+  mssql:
+    build:
+      context: ./mssql
+      dockerfile: Dockerfile
+    container_name: dev-sql
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "1433:1433"
+    volumes:
+      - "systemdb_named:/var/opt/mssql/data"
+      - "${DATA_DIR}:/var/opt/mssql/userdata"
+      - "${LOG_DIR}:/var/opt/mssql/userlog"
+      - "${TEMPDB_DIR}:/var/opt/mssql/tempdb"
+      - "${BACKUP_DIR}:/var/opt/mssql/backup"
+    healthcheck:
+      test: ["CMD-SHELL", "/usr/local/bin/sqlcmd -C -S localhost -U SA -P \"$MSSQL_SA_PASSWORD\" -Q 'SELECT 1'"]
+      interval: ${HEALTH_INTERVAL}s
+      retries: ${HEALTH_RETRIES}
+      start_period: ${HEALTH_START_PERIOD}s
+      timeout: ${HEALTH_TIMEOUT}s
+
+volumes:
+  systemdb_named:
+    driver: local
+'@
+} else {
+  $composeContent = @'
 version: "3.9"
 
 services:
@@ -209,13 +291,13 @@ services:
       - "${TEMPDB_DIR}:/var/opt/mssql/tempdb"
       - "${BACKUP_DIR}:/var/opt/mssql/backup"
     healthcheck:
-      # Parameterized timings; uses PATH sqlcmd
-      test: ["CMD-SHELL", "/usr/local/bin/sqlcmd -S localhost -U SA -P \"$MSSQL_SA_PASSWORD\" -Q 'SELECT 1'"]
+      test: ["CMD-SHELL", "/usr/local/bin/sqlcmd -C -S localhost -U SA -P \"$MSSQL_SA_PASSWORD\" -Q 'SELECT 1'"]
       interval: ${HEALTH_INTERVAL}s
       retries: ${HEALTH_RETRIES}
       start_period: ${HEALTH_START_PERIOD}s
       timeout: ${HEALTH_TIMEOUT}s
 '@
+}
 Write-TextFile -Path $composePath -Content $composeContent
 
 # ----- Dockerfile -----
@@ -280,16 +362,12 @@ echo "[entrypoint] Starting preliminary SQL Server instance for first-run initia
 /opt/mssql/bin/sqlservr &
 PRELIM_PID=$!
 
-echo "[entrypoint] Waiting (up to ${STARTUP_WAIT_SECONDS}s) for SQL Server to accept connections or signal readiness in errorlog..."
+echo "[entrypoint] Waiting (up to ${STARTUP_WAIT_SECONDS}s) for SQL Server login readiness..."
 START_TIME=$(date +%s)
 ready=0
 while true; do
-  if "$SQLCMD_BIN" -S localhost -U SA -P "${MSSQL_SA_PASSWORD}" -Q "SELECT 1" &>/dev/null; then
+  if "$SQLCMD_BIN" -C -S localhost -U SA -P "${MSSQL_SA_PASSWORD}" -Q "SELECT 1" &>/dev/null; then
     echo "[entrypoint] sqlcmd connectivity succeeded."; ready=1; break; fi
-  if grep -q "SQL Server is now ready for client connections" /var/opt/mssql/log/errorlog 2>/dev/null; then
-    echo "[entrypoint] Detected readiness phrase in errorlog."; ready=1; break; fi
-  if grep -q "Recovery is complete" /var/opt/mssql/log/errorlog 2>/dev/null; then
-    echo "[entrypoint] Detected 'Recovery is complete' in errorlog."; ready=1; break; fi
   NOW=$(date +%s)
   ELAPSED=$((NOW-START_TIME))
   if [ $ELAPSED -ge ${STARTUP_WAIT_SECONDS} ]; then
@@ -314,7 +392,7 @@ for f in /docker-entrypoint-initdb.d/*.sql; do
     continue
   fi
   echo "[entrypoint] Applying: $f"
-  if ! "$SQLCMD_BIN" -S localhost -U SA -P "${MSSQL_SA_PASSWORD}" -v SAMPLE_DB="${SAMPLE_DB}" REPLICATION_DISTRIBUTOR_PASSWORD="${REPLICATION_DISTRIBUTOR_PASSWORD}" -i "$f"; then
+  if ! "$SQLCMD_BIN" -C -S localhost -U SA -P "${MSSQL_SA_PASSWORD}" -v SAMPLE_DB="${SAMPLE_DB}" REPLICATION_DISTRIBUTOR_PASSWORD="${REPLICATION_DISTRIBUTOR_PASSWORD}" -i "$f"; then
     echo "[entrypoint] ERROR applying $f" >&2
     kill $PRELIM_PID || true
     exit 1
@@ -412,7 +490,7 @@ GO
 }
 
 # ----- 40-configure-replication.sql (optional) -----
-if ($EnableReplication) {
+if ($replicationEffective) {
   $init40 = @'
 PRINT 'Replication configuration script starting...';
 
@@ -447,7 +525,7 @@ GO
 '@
   Write-TextFile -Path (Join-Path $initPath "40-configure-replication.sql") -Content $init40
 } else {
-    Write-Host "Replication disabled (omit 40-configure-replication.sql). Use -EnableReplication to include."
+  Write-Host "Replication disabled (40-configure-replication.sql omitted). Use -DisableReplication to turn off (default is enabled)." -ForegroundColor Yellow
 }
 
 # ----- Project README -----
@@ -464,9 +542,11 @@ Project path: $projectPath
 - Default data/log paths configured via registry
 - Tempdb multi-file configuration (up to 8 files based on CPU count)
 - Optional sample database (use `-SampleDb 'Name'` or skip with `-SkipSampleDb`)
-- Optional replication bootstrap (local distributor + publisher) with `-EnableReplication`
+- Replication bootstrap ENABLED by default (local distributor + publisher) – use `-DisableReplication` to skip
 - Idempotent initialization scripts; safe to rebuild container with existing volumes
-- Extended first-run wait logic (configurable via `-StartupWaitSeconds`, default 900s) watches for connectivity OR readiness phrases in the errorlog.
+- Extended first-run wait logic (configurable via `-StartupWaitSeconds`, default 900s) requires a successful `sqlcmd` login; error log phrases are no longer treated as readiness.
+- Optional named volume for system databases with `-NamedSystemDbVolume` to avoid potential Windows bind mount filesystem quirks affecting system DB startup.
+- Optional destructive reset of persisted system databases with `-ResetSystemDbs` to re-initialize SA password or clear master/msdb customizations.
 
 ## Quick Start
 ```powershell
@@ -475,9 +555,9 @@ cd "$projectPath"
 docker compose up -d
 ```
 
-## With Replication
+## Disable Replication (replication is now enabled by default)
 ```powershell
-.\Initialize-MssqlDockerDev.ps1 -Root "$Root" -ProjectName "$ProjectName" -SaPassword "YourStrong!Passw0rd1" -EnableReplication
+.\Initialize-MssqlDockerDev.ps1 -Root "$Root" -ProjectName "$ProjectName" -SaPassword "YourStrong!Passw0rd1" -DisableReplication
 ```
 
 ## Verify
@@ -510,6 +590,10 @@ docker compose down
   ```
   Only do this if you intentionally need a clean key and understand the implications.
 - Use `-StartupWaitSeconds` if your host is slow and first-run system DB upgrade exceeds the default wait (e.g. `-StartupWaitSeconds 1200`).
+- The image's default self-signed certificate triggers ODBC Driver 18 encryption validation; all internal `sqlcmd` calls now use `-C` (Trust Server Certificate). For manual commands add `-C` or in SSMS set `TrustServerCertificate=True`.
+- Changing the SA password: updating `.env` alone does NOT change the persisted SA password once master database exists. Either:
+  1) Connect with the original password and run `ALTER LOGIN [sa] WITH PASSWORD='NewStr0ng!Pw1';` (preferred), or
+  2) Run the initializer with `-ResetSystemDbs` (destructive) to wipe system DBs so a fresh master is created using the new `-SaPassword`.
 "@
 Write-TextFile -Path $projectReadmePath -Content $projectReadme
 
@@ -520,6 +604,36 @@ if ($AutoStart) {
   try {
     & docker compose up -d 2>&1 | Write-Host
     Write-Host "Environment started (docker compose up -d)." -ForegroundColor Green
+
+    if ($WaitForReady) {
+      Write-Host "Waiting for container health & sqlcmd readiness (timeout ${PostStartWaitSeconds}s)..." -ForegroundColor Cyan
+      $startTime = Get-Date
+      $healthy = $false
+      $containerName = 'dev-sql'
+      while ((New-TimeSpan -Start $startTime -End (Get-Date)).TotalSeconds -lt $PostStartWaitSeconds) {
+        Start-Sleep -Seconds 5
+        $health = (& docker inspect --format '{{.State.Health.Status}}' $containerName 2>$null) | Out-String
+        if ($health -match 'healthy') {
+          # Validate sqlcmd
+          $envFile = Join-Path $projectPath '.env'
+          $saLine = (Get-Content $envFile | Where-Object { $_ -match '^MSSQL_SA_PASSWORD=' })
+          $saPw = $saLine -replace '^MSSQL_SA_PASSWORD=',''
+          $out = & docker exec $containerName /usr/local/bin/sqlcmd -C -S localhost -U SA -P $saPw -Q "SELECT 1" 2>&1
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Container healthy and SA login succeeded." -ForegroundColor Green
+            $healthy = $true
+            break
+          } else {
+            Write-Host "Health healthy but login retrying... ($out)" -ForegroundColor Yellow
+          }
+        } else {
+          Write-Host "Current health: $health.Trim()" -ForegroundColor DarkGray
+        }
+      }
+      if (-not $healthy) {
+        Write-Warning "Timed out waiting for readiness. Check 'docker logs dev-sql'."
+      }
+    }
   } catch {
     Write-Warning "Failed to AutoStart environment: $($_.Exception.Message)"
   } finally {
